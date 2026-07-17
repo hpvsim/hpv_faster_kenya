@@ -1,298 +1,272 @@
 '''
-Run HPVsim scenarios
-Note: requires an HPC to run with debug=False; with debug=True, should take 5-15 min
-to run.
+Run HPVsim v3 scenarios (catch-up vaccination x test-and-treat), migrated from v2.
+
+Migration highlights:
+  * hpv.default_dx('x') -> hpv.dx(name='x'); set .df afterwards.
+  * Interventions keyed by `name` (not label); each gets an explicit unique
+    name, and a treatment's name MUST differ from its product name
+    (product='ablation' -> name='ablation_rx').
+  * sim.get_intervention('x') is gone -> sim.interventions['x'].
+  * Re-screen eligibility uses the module-level ti_screened (NaN = never) rather
+    than the removed people.date_screened.
+  * hpv.MultiSim.merge/.split are gone; scenarios are run seed-by-seed and
+    reduced by hand into a utils-compatible msim_dict.
 '''
 
-
-# %% General settings
-
 import os
+os.environ.update(OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1',
+                  NUMEXPR_NUM_THREADS='1', MKL_NUM_THREADS='1')
 
-os.environ.update(
-    OMP_NUM_THREADS='1',
-    OPENBLAS_NUM_THREADS='1',
-    NUMEXPR_NUM_THREADS='1',
-    MKL_NUM_THREADS='1',
-)
-
-# Standard imports
 import numpy as np
 import sciris as sc
 import hpvsim as hpv
+import starsim as ss
 import pandas as pd
 
-# Imports from this repository
 import run_sims as rs
 import run_sims_nigeria as rsn
 import utils as ut
-from analyzers import cohort_cancers, person_years, vx_potential
+from analyzers import cohort_cancers
 
 
-# What to run
 debug = 0
-n_seeds = [2, 1][debug]  # How many seeds to run per cluster
+n_seeds = [2, 1][debug]
+
+COHORT_BANDS = [[10, 15], [15, 20], [20, 25], [25, 30], [30, 35],
+                [35, 40], [40, 45], [45, 50], [50, 55], [55, 60]]
 
 
-# %% Functions
+# Products are ss.Modules added to People by name; v3 raises if two modules
+# share a name. Interventions that reference the same product type (e.g. the
+# background S&T ablation and the catch-up TT ablation) must therefore use
+# DISTINCT product module names. df/hierarchy are resolved at construction, so
+# renaming .name afterwards is behaviour-preserving.
+def _dx_product(name, modname, csv=None):
+    p = hpv.dx(name=name)
+    if csv is not None:
+        p.df = pd.read_csv(csv)
+    p.name = modname
+    return p
+
+
+def _tx_product(name, modname):
+    p = hpv.tx(name=name)
+    p.name = modname
+    return p
+
+
+def _radiation_product(modname):
+    p = hpv.radiation()
+    p.name = modname
+    return p
+
+
+# %% Intervention builders
 def make_st(screen_coverage=0.15, triage_coverage=0.9, treat_coverage=0.75, start_year=2020):
-    """ Make screening & treatment intervention """
-
+    """Background routine screen & treat cascade."""
     age_range = [30, 50]
-    len_age_range = (age_range[1]-age_range[0])/2
-    model_annual_screen_prob = 1 - (1 - screen_coverage)**(1/len_age_range)
+    len_age_range = (age_range[1] - age_range[0]) / 2
+    model_annual_screen_prob = 1 - (1 - screen_coverage) ** (1 / len_age_range)
 
-    screen_eligible = lambda sim: np.isnan(sim.people.date_screened) | \
-                                  (sim.t > (sim.people.date_screened + 5 / sim['dt']))
+    def screen_eligible(sim):
+        s = sim.interventions['screening']
+        ti = s.ti_screened
+        never = np.isnan(ti.values)
+        due = (float(sim.ti) - ti.values) * float(sim.t.dt) > 5
+        return ti.auids[never | due]
+
     screening = hpv.routine_screening(
-        prob=model_annual_screen_prob,
-        eligibility=screen_eligible,
-        start_year=start_year,
-        product='hpv',
-        age_range=age_range,
-        label='screening'
-    )
+        prob=model_annual_screen_prob, eligibility=screen_eligible,
+        start_year=start_year, product=_dx_product('hpv', 'dx_hpv_bg'), age_range=age_range,
+        name='screening', label='screening')
 
-    # Assign treatment
-    screen_positive = lambda sim: sim.get_intervention('screening').outcomes['positive']
+    screen_positive = lambda sim: sim.interventions['screening'].outcomes['positive']
     assign_treatment = hpv.routine_triage(
-        start_year=start_year,
-        prob=triage_coverage,
-        annual_prob=False,
-        product='tx_assigner',
-        eligibility=screen_positive,
-        label='tx assigner'
-    )
+        start_year=start_year, prob=triage_coverage, annual_prob=False,
+        product=_dx_product('tx_assigner', 'txasgn_bg'), eligibility=screen_positive,
+        name='assign_tx', label='tx assigner')
 
-    ablation_eligible = lambda sim: sim.get_intervention('tx assigner').outcomes['ablation']
-    ablation = hpv.treat_num(
-        prob=treat_coverage,
-        product='ablation',
-        eligibility=ablation_eligible,
-        label='ablation'
-    )
+    ablation_eligible = lambda sim: sim.interventions['assign_tx'].outcomes['ablation']
+    ablation = hpv.treat_num(prob=treat_coverage, product=_tx_product('ablation', 'tx_ablation_bg'),
+                             eligibility=ablation_eligible, name='ablation_rx', label='ablation')
 
-    excision_eligible = lambda sim: list(set(sim.get_intervention('tx assigner').outcomes['excision'].tolist() +
-                                             sim.get_intervention('ablation').outcomes['unsuccessful'].tolist()))
-    excision = hpv.treat_num(
-        prob=treat_coverage,
-        product='excision',
-        eligibility=excision_eligible,
-        label='excision'
-    )
+    excision_eligible = lambda sim: ss.uids(sorted(set(
+        sim.interventions['assign_tx'].outcomes['excision'].tolist() +
+        sim.interventions['ablation_rx'].outcomes['unsuccessful'].tolist())))
+    excision = hpv.treat_num(prob=treat_coverage, product=_tx_product('excision', 'tx_excision_bg'),
+                             eligibility=excision_eligible, name='excision_rx', label='excision')
 
-    radiation_eligible = lambda sim: sim.get_intervention('tx assigner').outcomes['radiation']
-    radiation = hpv.treat_num(
-        prob=treat_coverage/4,  # assume an additional dropoff in CaTx coverage
-        product=hpv.radiation(),
-        eligibility=radiation_eligible,
-        label='radiation'
-    )
+    radiation_eligible = lambda sim: sim.interventions['assign_tx'].outcomes['radiation']
+    radiation = hpv.treat_num(prob=treat_coverage / 4, product=_radiation_product('tx_radiation_bg'),
+                              eligibility=radiation_eligible, name='radiation_rx', label='radiation')
 
-    st_intvs = [screening, assign_treatment, ablation, excision, radiation]
-
-    return st_intvs
+    return [screening, assign_treatment, ablation, excision, radiation]
 
 
 def make_routine_vx(product='nonavalent', start_year=2019):
-
     routine_age = (9, 10)
-    eligibility = lambda sim: (sim.people.doses == 0)
-
-    # Baseline vaccination scenarios
+    # v2 used people.doses==0 (never vaccinated); v3 tracks per-intervention
+    # `vaccinated` BoolArr on the module.
+    eligibility = lambda sim: ~sim.interventions['Routine vx'].vaccinated
     vx_years = np.arange(start_year, 2100 + 1)
     scaleup = [0.25, 0.33, 0.29, 0.25, 0.62, 0.79]
-
-    # Maintain 90%
     final_cov = 0.9
-    vx_cov = np.concatenate([scaleup+[final_cov]*(len(vx_years)-len(scaleup))])
+    vx_cov = np.concatenate([scaleup + [final_cov] * (len(vx_years) - len(scaleup))])
 
     routine_vx = hpv.campaign_vx(
-        prob=vx_cov,
-        years=vx_years,
-        product=product,
-        age_range=routine_age,
-        eligibility=eligibility,
-        interpolate=False,
-        annual_prob=False,
-        label='Routine vx'
-    )
-
+        prob=vx_cov, years=vx_years, product=_vx_product('vx_routine', product),
+        age_range=routine_age, eligibility=eligibility, interpolate=False,
+        name='Routine vx', label='Routine vx')
     return [routine_vx]
 
 
 def make_hpv_test():
-    hpvdna = hpv.default_dx('hpv')
+    hpvdna = hpv.dx(name='hpv')
     hpvdna.df = pd.read_csv('hpvdna.csv')
     return hpvdna
 
 
-def make_catchup_vx(product='nonavalent', catchup_cov=0.9, lower_age=10, upper_age=15, start_year=2026, add_tt=False, add_vx=True):
+def _vx_product(modname, name='nonavalent'):
+    """Build a prophylactic vaccine product with a UNIQUE module name.
 
+    Two vaccination interventions (routine + catch-up) each create their own
+    product module; v3 names every hpv.vx module 'vx' by default, so adding a
+    second one raises "Module vx already added". Behaviour keys off the `name`
+    par (data lookup), not the module name, so overriding module.name is safe.
+    """
+    p = hpv.vx(name=name)
+    p.name = modname
+    return p
+
+
+def make_catchup_vx(product='nonavalent', catchup_cov=0.9, lower_age=10, upper_age=15,
+                    start_year=2026, add_tt=False, add_vx=True):
     intvs = []
     age_range = [lower_age, upper_age]
 
     if add_vx:
-        eligibility = lambda sim: (sim.people.doses == 0)
-
+        elig = lambda sim: ~sim.interventions['Catchup vx'].vaccinated
         routine_vx = hpv.campaign_vx(
-            prob=catchup_cov,
-            years=[start_year],
-            product=product,
-            age_range=age_range,
-            eligibility=eligibility,
-            interpolate=False,
-            annual_prob=False,
-            label='Catchup vx'
-        )
-
+            prob=catchup_cov, years=[start_year], product=_vx_product('vx_catchup', product),
+            age_range=age_range, eligibility=elig, interpolate=False,
+            name='Catchup vx', label='Catchup vx')
         intvs = [routine_vx]
 
     if add_tt:
-
-        # Add test & treat
-        primary = make_hpv_test()
+        primary = _dx_product('hpv', 'dx_hpv_tt', csv='hpvdna.csv')
         screening = hpv.campaign_screening(
-            prob=catchup_cov,
-            interpolate=False,
-            annual_prob=False,
-            # eligibility=eligibility,
-            years=[start_year],
-            product=primary,
-            age_range=age_range,
-            label='screening_older'
-        )
+            prob=catchup_cov, interpolate=False, years=[start_year], product=primary,
+            age_range=age_range, name='screening_older', label='screening_older')
 
-        # Assign treatment
-        tx_assigner = hpv.default_dx('tx_assigner')
-        tx_assigner.df = pd.read_csv('tx_assigner_faster.csv')
-        screen_positive = lambda sim: sim.get_intervention('screening_older').outcomes['positive']
+        tx_assigner = _dx_product('tx_assigner', 'txasgn_tt', csv='tx_assigner_faster.csv')
+        screen_positive = lambda sim: sim.interventions['screening_older'].outcomes['positive']
         assign_treatment = hpv.campaign_triage(
-            years=start_year,
-            prob=1,  # ASSUME NO LTFU
-            annual_prob=False,
-            interpolate=False,
-            product=tx_assigner,
-            eligibility=screen_positive,
-            label='tx_assigner_faster'
-        )
+            years=[start_year], prob=1, interpolate=False,
+            product=tx_assigner, eligibility=screen_positive,
+            name='tx_assigner_faster', label='tx_assigner_faster')
 
-        # Ablation treatment
-        ablation_eligible = lambda sim: sim.get_intervention('tx_assigner_faster').outcomes['ablation']
-        ablation = hpv.treat_num(
-            prob=0.9,
-            product='ablation',
-            eligibility=ablation_eligible,
-            label='ablation_faster'
-        )
-        # Excision treatment
-        excision_eligible = lambda sim: list(set(sim.get_intervention('tx_assigner_faster').outcomes['excision'].tolist()
-                                                + sim.get_intervention('ablation_faster').outcomes['unsuccessful'].tolist()))
-        excision = hpv.treat_num(
-            prob=0.9,
-            product='excision',
-            eligibility=excision_eligible,
-            label='excision_faster'
-        )
-        # Radiation treatment
-        radiation_eligible = lambda sim: sim.get_intervention('tx_assigner_faster').outcomes['radiation']
-        radiation = hpv.treat_num(
-            prob=0.9, 
-            product=hpv.radiation(),
-            eligibility=radiation_eligible,
-            label='radiation_faster'
-        )
+        ablation_eligible = lambda sim: sim.interventions['tx_assigner_faster'].outcomes['ablation']
+        ablation = hpv.treat_num(prob=0.9, product=_tx_product('ablation', 'tx_ablation_tt'),
+                                 eligibility=ablation_eligible, name='ablation_faster', label='ablation_faster')
+        excision_eligible = lambda sim: ss.uids(sorted(set(
+            sim.interventions['tx_assigner_faster'].outcomes['excision'].tolist() +
+            sim.interventions['ablation_faster'].outcomes['unsuccessful'].tolist())))
+        excision = hpv.treat_num(prob=0.9, product=_tx_product('excision', 'tx_excision_tt'),
+                                 eligibility=excision_eligible, name='excision_faster', label='excision_faster')
+        radiation_eligible = lambda sim: sim.interventions['tx_assigner_faster'].outcomes['radiation']
+        radiation = hpv.treat_num(prob=0.9, product=_radiation_product('tx_radiation_tt'),
+                                  eligibility=radiation_eligible, name='radiation_faster', label='radiation_faster')
 
-        intvs += [
-            screening, assign_treatment, ablation, excision, radiation,
-        ]
+        intvs += [screening, assign_treatment, ablation, excision, radiation]
 
     return intvs
 
 
-def make_sims(location='kenya', calib_pars=None, scenarios=None, end=2100):
-    """ Set up scenarios """
+# %% Run + process (MultiSim-free)
+def _make_cohort_analyzers():
+    return [cohort_cancers(cohort_age=list(b), start=2026) for b in COHORT_BANDS]
 
-    all_msims = sc.autolist()
+
+def _annualize(sim, arr):
+    yv = np.floor(np.asarray(sim.timevec.years)).astype(int)
+    arr = np.asarray(arr)
+    uy = np.unique(yv)
+    return uy, np.array([arr[yv == y].sum() for y in uy])
+
+
+def _vaccinations_total(sim):
+    """Scale-weighted total catch-up vaccinations (v3 has no per-year dose result)."""
+    try:
+        iv = sim.interventions['Catchup vx']
+    except Exception:
+        return 0.0
+    return float(np.asarray(sim.people.scale[iv.vaccinated.uids]).sum())
+
+
+def _process_scenario(sims):
+    mres = sc.objdict()
+    # Cohort-cancer analyzers (looked up by name; iterating an ss.ndict yields
+    # keys, not modules, so build the label list from COHORT_BANDS directly).
+    labels = [f'cohort_cancers_{b[0]}_{b[1]}' for b in COHORT_BANDS]
+    for alabel in labels:
+        alist = [s.analyzers[alabel] for s in sims]
+        red = cohort_cancers.reduce(alist)
+        mres[alabel] = float(red.cum_cancers_best)
+        mres[f'{alabel}_low'] = float(red.cum_cancers_low)
+        mres[f'{alabel}_high'] = float(red.cum_cancers_high)
+
+    # Annual cancers / cancer_deaths (scale-aware: use sim.results.hpvtotal)
+    per_c, per_d, years = [], [], None
+    for s in sims:
+        years, ac = _annualize(s, s.results.hpvtotal.new_cancers)
+        _, ad = _annualize(s, s.results.hpvtotal.new_cancer_deaths)
+        per_c.append(ac); per_d.append(ad)
+    C = np.vstack(per_c); D = np.vstack(per_d)
+    mres['year'] = years.astype(float)
+    mres['cancers'] = ut._ResultTS(np.median(C, 0), np.quantile(C, 0.1, 0), np.quantile(C, 0.9, 0))
+    mres['cancer_deaths'] = ut._ResultTS(np.median(D, 0), np.quantile(D, 0.1, 0), np.quantile(D, 0.9, 0))
+    mres['vaccinations'] = np.array([np.median([_vaccinations_total(s) for s in sims])])
+    return mres
+
+
+def run_scenario_set(location='kenya', calib_pars=None, scenarios=None, end=2100,
+                     n_seeds=n_seeds, verbose=-1):
+    """Run each scenario x n_seeds and return a utils-compatible msim_dict."""
+    make_sim = rsn.make_sim if location == 'nigeria' else rs.make_sim
+    msim_dict = sc.objdict()
     for name, interventions in scenarios.items():
-        sims = sc.autolist()
+        seed_sims = []
         for seed in range(n_seeds):
-            print(f'Creating scenario "{name}"')
-
-            # Create analyzers for each aga cohort
-            analyzers = []
-            for cohort_age in [[10, 15], [15, 20], [20, 25], [25, 30], [30, 35], [35, 40], [40, 45], [45, 50], [50, 55], [55, 60]]:
-                analyzers.append(cohort_cancers(cohort_age=cohort_age, start=2026))
-
-            if location == 'nigeria':
-                sim = rsn.make_sim(location=location, calib_pars=calib_pars, debug=debug, interventions=interventions, analyzers=analyzers, end=end, seed=seed, verbose=-1)
-            else:
-                sim = rs.make_sim(location=location, calib_pars=calib_pars, debug=debug, interventions=interventions, analyzers=analyzers, end=end, seed=seed, verbose=-1)
-
-            sim.label = name+f'-{seed}'
-            sims += sim
-        all_msims += hpv.MultiSim(sims)
-
-    msim = hpv.MultiSim.merge(all_msims, base=False)
-
-    return msim
+            sim = make_sim(location=location, calib_pars=calib_pars, debug=debug,
+                           interventions=sc.dcp(list(interventions)),
+                           analyzers=_make_cohort_analyzers(),
+                           end=end, seed=seed, verbose=verbose)
+            sim.label = f'{name}-{seed}'
+            sim.run()
+            seed_sims.append(sim)
+        msim_dict[name] = _process_scenario(seed_sims)
+        print(f'  scenario "{name}": cancers 2025+ = '
+              f'{np.sum(msim_dict[name]["cancers"].values):.0f}', flush=True)
+    return msim_dict
 
 
-def run_sims(location='kenya', calib_pars=None, scenarios=None, verbose=0.2):
-    """ Run the simulations """
-    msim = make_sims(location=location, calib_pars=calib_pars, scenarios=scenarios)
-    msim.run(verbose=verbose)
-    return msim
-
-
-# %% Run as a script
+# %% Run as a script (full sweep; heavy — use run_reduced.py for verification)
 if __name__ == '__main__':
-
+    assert hpv.__version__ == '3.0.0', f'expected 3.0.0, got {hpv.__version__}'
     T = sc.timer()
-    debug_run = False
-    do_run = True
-    do_save = True
-    do_process = True
-    location = 'kenya'  #'kenya'
-    coverage_levels = [30, 40, 50, 70, 90]  # Coverage levels to iterate over
+    location = 'kenya'
+    coverage_levels = [30, 40, 50, 70, 90]
+    calib_pars = sc.loadobj(f'results/{location}_pars.obj')
 
-    # Run scenarios (usually on VMs, runs n_seeds in parallel over M scenarios)
-    if debug_run:
-        print(f'Debugging and investigating location: {location}')
-
-        calib_pars = sc.loadobj(f'results/{location}_pars.obj')
-
-        # Create analyzers for each age cohort
-        analyzers = []
-        for cohort_age in [[10, 15], [15, 20], [20, 25], [25, 30], [30, 35], [35, 40], [40, 45], [45, 50], [50, 55], [55, 60]]:
-            analyzers.append(cohort_cancers(cohort_age=cohort_age, start=2026))
-
-        sim = rs.make_sim(location=location, calib_pars=calib_pars, debug=debug, interventions=None, analyzers=analyzers, end=2100)
-        sim.run()
-
-        sc.saveobj(f'raw_results/sim_{location}.sim', sim)
-
-        print('Done')
-
-    # Iterate over coverage levels
+    mds = {}
     for coverage in coverage_levels:
-        print(f'\n{"="*80}')
-        print(f'Processing coverage level: {coverage}%')
-        print(f'{"="*80}\n')
-
-        catchup_cov = coverage / 100  # Convert percentage to decimal
-
-        # Define scenarios for this coverage level
-        scenarios = dict()
+        catchup_cov = coverage / 100
+        scenarios = sc.objdict()
         scenarios['No interventions'] = []
         background_intvs = make_st() + make_routine_vx()
         scenarios['Baseline'] = background_intvs
-
-        # Add catch-up scenarios
-        lower_ages = [10, 15, 20, 25, 30, 35, 40, 45, 50, 55]
-        age_bands = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50]
-        for lower_age in lower_ages:
-            for age_band in age_bands:
+        for lower_age in [10, 15, 20, 25, 30, 35, 40, 45, 50, 55]:
+            for age_band in [5, 10, 15, 20, 25, 30, 35, 40, 45, 50]:
                 if lower_age + age_band > 60:
                     continue
                 upper_age = lower_age + age_band
@@ -300,77 +274,13 @@ if __name__ == '__main__':
                     for add_tt in [True, False]:
                         if not add_vx and not add_tt:
                             continue
-                        scen_name = f'Catch-up {lower_age}-{upper_age}: '
-                        if add_tt:
-                            scen_name += 'TT'
-                        if add_vx:
-                            scen_name += 'V'
-                        catchup_intvs = make_catchup_vx(catchup_cov=catchup_cov, lower_age=lower_age, upper_age=upper_age, add_tt=add_tt, add_vx=add_vx)
-                        scenarios[scen_name] = background_intvs + catchup_intvs
-        print(f'Defined {len(scenarios)} scenarios for {coverage}% coverage')
+                        scen = f'Catch-up {lower_age}-{upper_age}: ' + ('TT' if add_tt else '') + ('V' if add_vx else '')
+                        scenarios[scen] = background_intvs + make_catchup_vx(
+                            catchup_cov=catchup_cov, lower_age=lower_age, upper_age=upper_age,
+                            add_tt=add_tt, add_vx=add_vx)
+        mds[coverage] = run_scenario_set(location=location, calib_pars=calib_pars,
+                                         scenarios=scenarios, end=2100)
 
-        if do_run:
-            print(f'Running scenarios for location: {location}, coverage: {coverage}%')
-
-            calib_pars = sc.loadobj(f'results/{location}_pars.obj')
-            msim = run_sims(location=location, calib_pars=calib_pars, scenarios=scenarios, verbose=-1)
-
-            if do_save:
-                sc.saveobj(f'raw_results/scens_{location}_{coverage}.msim', msim)
-                print(f'Saved raw results to: raw_results/scens_{location}_{coverage}.msim')
-
-        if do_process:
-            print(f'Post-processing results for {coverage}% coverage...')
-            if not do_run:
-                msim = sc.loadobj(f'raw_results/scens_{location}_{coverage}.msim')
-
-            metrics = ['year', 'asr_cancer_incidence', 'cancers', 'cancer_deaths']
-
-            # Process results
-            scen_labels = list(scenarios.keys())
-            print(f'Processing {len(scen_labels)} scenarios')
-            mlist = msim.split(chunks=len(scen_labels))
-
-            msim_dict = sc.objdict()
-            for si, scen_label in enumerate(scen_labels):
-
-                mres = sc.objdict()
-
-                # Deal with analyzers
-                analyzer_labels = [a.label for a in mlist[si].sims[0].analyzers]
-                for alabel in analyzer_labels:
-                    base_analyzer = mlist[si].sims[0].get_analyzer(alabel)
-                    alist = [sim.get_analyzer(alabel) for sim in mlist[si].sims]
-                    reduced_analyzer = base_analyzer.reduce(alist)
-                    mres[alabel] = reduced_analyzer.cum_cancers_best
-                    mres[f'{alabel}_low'] = reduced_analyzer.cum_cancers_low
-                    mres[f'{alabel}_high'] = reduced_analyzer.cum_cancers_high
-                    mres[f'raw_{alabel}'] = reduced_analyzer.raw
-
-                reduced_sim = mlist[si].reduce(output=True)
-                for metric in metrics:
-                    mres[metric] = reduced_sim.results[metric]
-
-                # Pull out characteristics of sim to decide what resources we need
-                programs = {
-                    "Catchup vx": "vaccinations",
-                }
-                for intv_name in set(programs.values()): mres[intv_name] = np.zeros_like(mres.year)
-                for intv_name, df_key in programs.items():
-                    if reduced_sim.get_intervention(intv_name, die=False) is not None:
-                        mres[df_key] += reduced_sim.get_intervention(intv_name).n_products_used.values
-
-                msim_dict[scen_label] = mres
-
-            sc.saveobj(f'raw_results/scens_{location}_{coverage}.obj', msim_dict)
-            print(f'Saved processed results to: raw_results/scens_{location}_{coverage}.obj')
-
-    # Extract plot-ready CSVs (merged across coverages)
-    print('\nExtracting plot-ready CSVs...')
-    mds = {cov: sc.loadobj(f'raw_results/scens_{location}_{cov}.obj') for cov in coverage_levels}
     ut.merge_coverage_csvs(mds, f'scens_{location}', resfolder='results',
                            location=location, year_start=2015, ts_metrics=None)
-    print(f'  -> results/scens_{location}_cumulative.csv + _cohort.csv')
-
     T.toc()
-    print('\nAll coverage levels complete!')

@@ -226,7 +226,7 @@ def get_age_causal_df(sim):
 
     Filters mirror the legacy `plot_age_causal.get_age_causal_df`.
     """
-    dt_res = sim.get_analyzer('age_causal_infection')
+    dt_res = sim.analyzers['age_causal_infection']  # v3: no sim.get_analyzer
     pieces = []
     ac_ages = np.array(dt_res.age_causal)
     for arr, event, upper in [

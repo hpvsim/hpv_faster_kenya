@@ -30,8 +30,9 @@ os.environ.update(
 import numpy as np
 import sciris as sc
 import hpvsim as hpv
-import hpvsim.utils as hpu
+import starsim as ss
 import run_sims as rs
+import run_scenarios as rsc
 
 
 # Settings
@@ -42,66 +43,67 @@ start_year = 2026
 location = 'kenya'
 
 
-class fixed_cohort_cancers(hpv.Analyzer):
-    """Track lifetime cancers among agents identified by index at start_year.
+class fixed_cohort_cancers(ss.Analyzer):
+    """Track lifetime cancers among agents identified by uid at start_year (v3).
 
-    Uses RAW agent counts (not scale-weighted) to avoid bias from the multi-scale
-    mechanism, which reduces Level0 agent scale factors when Level1 clones are
-    created for cancer resolution.
+    Uses RAW agent counts (not scale-weighted). Cohort = base (non-fine) females
+    in the age band at start. Cancers are matched by uid against the fixed cohort.
+
+    CAVEAT (v3 grow multiscale): with ms_agent_ratio>1, extra cancers are realised
+    on spawned FINE agents whose uids are NOT in the base cohort set, so this
+    fixed-uid tracking undercounts. For a faithful vaccine-efficacy-by-age
+    analysis in v3, run this at ms_agent_ratio=1.
     """
 
-    def __init__(self, cohort_age=None, start=None, **kwargs):
-        super().__init__(**kwargs)
-        self.start = start or 2026
+    def __init__(self, cohort_age=None, start=None, name=None, **kwargs):
         self.cohort_age = cohort_age or [9, 10]
         self.label = f'fixed_cohort_{self.cohort_age[0]}_{self.cohort_age[1]}'
+        super().__init__(name=name or self.label, label=self.label, **kwargs)
+        self.start = start or 2026
         self.cohort_inds = None
         self.cancers = 0
         self.n_cohort = 0
         self.identified = False
 
-    def initialize(self, sim):
-        super().initialize()
+    def init_pre(self, sim):
+        super().init_pre(sim)
+        from hpvsim.hpv import HPV
+        self.hpv_modules = [d for d in sim.diseases.values() if isinstance(d, HPV)]
 
-    def apply(self, sim):
+    def step(self):
+        sim = self.sim
         ppl = sim.people
-        year = sim.yearvec[sim.t]
+        year = float(sim.timevec[sim.ti].years)
 
-        # Identify the cohort once at the start year
         if not self.identified and year >= self.start:
-            age_lo = self.cohort_age[0]
-            age_hi = self.cohort_age[1]
-            in_cohort = ((ppl.sex == 0) & (ppl.age >= age_lo) & (ppl.age < age_hi)
-                         & ppl.alive & ppl.level0)
-            self.cohort_inds = set(hpu.true(in_cohort).tolist())
-            self.n_cohort = len(self.cohort_inds)  # Raw count
+            lo, hi = self.cohort_age
+            fine = ppl.fine if hasattr(ppl, 'fine') else None
+            in_cohort = ppl.female & (ppl.age >= lo) & (ppl.age < hi) & ppl.alive
+            if fine is not None:
+                in_cohort = in_cohort & ~fine
+            self.cohort_inds = set(in_cohort.uids.tolist())
+            self.n_cohort = len(self.cohort_inds)
             self.identified = True
 
         if not self.identified:
             return
 
-        # Track new cancers among cohort members (any genotype), raw count
-        new_cancer = (ppl.date_cancerous == sim.t).any(axis=0)
-        if new_cancer.any():
-            cancer_inds = set(hpu.true(new_cancer).tolist())
-            cohort_cancer = cancer_inds & self.cohort_inds
-            if cohort_cancer:
-                self.cancers += len(cohort_cancer)
+        new = set()
+        for m in self.hpv_modules:
+            new |= set(((m.ti_cancerous == sim.ti) & m.cancerous).uids.tolist())
+        hit = new & self.cohort_inds
+        if hit:
+            self.cancers += len(hit)
 
 
 def make_vx_at_age(age, product='nonavalent'):
     """Create a one-time 100% vaccination campaign for a single-year age cohort."""
-    eligibility = lambda sim: (sim.people.doses == 0)
+    vxname = f'Vax age {age}'
+    eligibility = lambda sim: ~sim.interventions[vxname].vaccinated
     vx = hpv.campaign_vx(
-        prob=1.0,
-        years=[start_year],
-        product=product,
-        age_range=(age, age + 1),
-        eligibility=eligibility,
-        interpolate=False,
-        annual_prob=False,
-        label=f'Vax age {age}'
-    )
+        prob=1.0, years=[start_year], product=rsc._vx_product(f'vx_{age}', product),
+        age_range=(age, age + 1), eligibility=eligibility, interpolate=False,
+        name=vxname, label=vxname)
     return [vx]
 
 
@@ -131,7 +133,7 @@ def run_one_sim(sim):
     res = dict()
     for age in vx_ages:
         alabel = f'fixed_cohort_{age}_{age + 1}'
-        analyzer = sim.get_analyzer(alabel)
+        analyzer = sim.analyzers[alabel]
         res[f'cancers_{age}'] = analyzer.cancers
         res[f'n_cohort_{age}'] = analyzer.n_cohort
     return res

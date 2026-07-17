@@ -26,9 +26,8 @@ import hpvsim as hpv
 import pandas as pd
 import pylab as pl
 
-import run_sims as rs
+import run_scenarios as rsc
 from run_scenarios import make_st, make_routine_vx, make_catchup_vx
-from analyzers import cohort_cancers
 
 # %% Configuration
 debug = 0
@@ -51,53 +50,6 @@ location = 'kenya'
 
 
 # %% Helper functions
-def make_sims(calib_pars, scenarios):
-    """Create MultiSim for a set of scenarios."""
-    all_msims = sc.autolist()
-    for name, interventions in scenarios.items():
-        sims = sc.autolist()
-        for seed in range(n_seeds):
-            analyzers = [cohort_cancers(cohort_age=ca, start=2026) for ca in all_cohort_ages]
-            sim = rs.make_sim(
-                location=location,
-                calib_pars=calib_pars,
-                debug=debug,
-                interventions=interventions,
-                analyzers=analyzers,
-                end=2100,
-                seed=seed,
-                verbose=-1,
-            )
-            sim.label = f'{name}-{seed}'
-            sims += sim
-        all_msims += hpv.MultiSim(sims)
-    return hpv.MultiSim.merge(all_msims, base=False)
-
-
-def process_msim(msim, scenarios):
-    """Extract cohort cancer counts from a completed MultiSim."""
-    scen_labels = list(scenarios.keys())
-    mlist = msim.split(chunks=len(scen_labels))
-
-    msim_dict = sc.objdict()
-    for si, scen_label in enumerate(scen_labels):
-        mres = sc.objdict()
-
-        # Process analyzers
-        analyzer_labels = [a.label for a in mlist[si].sims[0].analyzers]
-        for alabel in analyzer_labels:
-            base_analyzer = mlist[si].sims[0].get_analyzer(alabel)
-            alist = [sim.get_analyzer(alabel) for sim in mlist[si].sims]
-            reduced = base_analyzer.reduce(alist)
-            mres[alabel] = reduced.cum_cancers_best
-            mres[f'{alabel}_low'] = reduced.cum_cancers_low
-            mres[f'{alabel}_high'] = reduced.cum_cancers_high
-
-        msim_dict[scen_label] = mres
-
-    return msim_dict
-
-
 def sum_cohort_cancers(mres, cohort_keys, suffix=''):
     """Sum cumulative cancers across the specified cohorts."""
     total = 0
@@ -148,17 +100,12 @@ if __name__ == '__main__':
 
         print(f'Defined {len(scenarios)} scenarios')
 
-        msim = make_sims(calib_pars, scenarios)
-        msim.run(verbose=-1)
-
-        msim_dict = process_msim(msim, scenarios)
+        msim_dict = rsc.run_scenario_set(location=location, calib_pars=calib_pars,
+                                         scenarios=scenarios, end=2100, n_seeds=n_seeds)
 
         if do_save:
             sc.saveobj(results_file, msim_dict)
             print(f'Saved results to {results_file}')
-
-            # Also save the raw msim
-            sc.saveobj(results_file.replace('.obj', '.msim'), msim)
 
             # Plot-ready cohort CSV alongside the summary CSV produced below
             import utils as ut
