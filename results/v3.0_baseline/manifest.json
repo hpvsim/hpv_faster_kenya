@@ -1,0 +1,12 @@
+{
+  "hpvsim_version": "3.0.0",
+  "engine": "v3.0 (starsim, grow multiscale)",
+  "location": "kenya",
+  "coverages": [
+    90
+  ],
+  "n_seeds": 2,
+  "config": "n_agents=10000 dt=0.25 start=1960 ms_agent_ratio=100 init_seeding=exclusive",
+  "end": 2100,
+  "date": "2026-07-17"
+}

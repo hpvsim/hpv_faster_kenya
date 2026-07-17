@@ -1,0 +1,10 @@
+coverage,location,scenario,metric,value,low,high
+90,kenya,Baseline,cancers,1669121.4647,1649166.2187,1689076.7107
+90,kenya,Baseline,cancer_deaths,1417901.9546,1400886.8104,1434917.0988
+90,kenya,Baseline,vaccinations,0.0000,,
+90,kenya,Catch-up 10-40: V,cancers,1060337.6591,1037007.1883,1083668.1300
+90,kenya,Catch-up 10-40: V,cancer_deaths,935579.6443,914835.7373,956323.5513
+90,kenya,Catch-up 10-40: V,vaccinations,12466304.5000,,
+90,kenya,Catch-up 10-60: TTV,cancers,768128.8483,754144.4648,782113.2318
+90,kenya,Catch-up 10-60: TTV,cancer_deaths,671880.4811,659280.0327,684480.9294
+90,kenya,Catch-up 10-60: TTV,vaccinations,16536745.0000,,
