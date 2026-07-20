@@ -101,14 +101,16 @@ def make_network(location='kenya', calib_pars=None, dt=0.25, overrides=None):
     if 'debut' in calib and calib['debut'] is not None:
         ov['debut'] = calib['debut']
 
-    # layer_probs: v3's SexualNetwork applies these DIRECTLY as a per-step
-    # Bernoulli participation prob (no annual->per-step conversion; see
-    # hpvsim/network.py). The project's values were calibrated per-timestep,
-    # so they are passed RAW (unlike cross_layer below).
-    #
-    # cross_layer: v3 treats it as an ANNUAL ss.prob and converts to per-step
-    # internally (.to_prob(dt)). The calibrated per-timestep values are
-    # therefore annualized so the recovered per-step prob matches v2.
+    # v2.3+/v3 treat layer_probs AND cross_layer as ANNUAL probabilities and
+    # convert to per-step internally via 1-(1-p)^dt (SexualNetwork calls
+    # layer_probs['f'/'m'].to_prob(dt); see hpvsim/network.py). This project's
+    # values are calibrated PER-TIMESTEP (the v2.2.6 convention, before the
+    # issue-#13 annual-scaling change added in v2.3), so BOTH must be annualized
+    # here — otherwise the engine under-converts them (e.g. 0.7 -> 0.26/step),
+    # transmission drops below R=1, and the epidemic collapses. (This matches
+    # the _layer_probs_to_annual step on the v2.3-prob-conversion branch.)
+    if ov.get('layer_probs') is not None:
+        ov['layer_probs'] = _annualize_layer_probs(ov['layer_probs'], dt)
     m_cross = calib.get('m_cross_layer', None)
     f_cross = calib.get('f_cross_layer', None)
     if m_cross is not None:
