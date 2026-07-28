@@ -215,11 +215,13 @@ def _process_scenario(sims):
         mres[f'{alabel}_low'] = float(red.cum_cancers_low)
         mres[f'{alabel}_high'] = float(red.cum_cancers_high)
 
-    # Annual cancers / cancer_deaths (scale-aware: use sim.results.hpvtotal)
+    # Annual cancers / cancer_deaths (scale-aware: use sim.results.all_hpv)
+    # NB: engine renamed the pooled group hpvtotal -> all_hpv (claudecontrol
+    # commit cad718b4); this keeps the scenario reducer working under 3.0.0.
     per_c, per_d, years = [], [], None
     for s in sims:
-        years, ac = _annualize(s, s.results.hpvtotal.new_cancers)
-        _, ad = _annualize(s, s.results.hpvtotal.new_cancer_deaths)
+        years, ac = _annualize(s, s.results.all_hpv.new_cancers)
+        _, ad = _annualize(s, s.results.all_hpv.new_cancer_deaths)
         per_c.append(ac); per_d.append(ad)
     C = np.vstack(per_c); D = np.vstack(per_d)
     mres['year'] = years.astype(float)
