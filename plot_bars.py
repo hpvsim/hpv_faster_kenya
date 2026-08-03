@@ -8,10 +8,161 @@ import sciris as sc
 import numpy as np
 import utils as ut
 import pandas as pd
+import starsim as ss
 import matplotlib.pyplot as plt
 
 
- 
+# %% v2 -> v3 results adapter for the finished-sim plotters
+#
+# plot_baseline / plot_cohort_simplified / plot_cohort_decomposition were
+# written against v2's ANNUAL native results (sim.results['cancers'],
+# 'cancers_by_age', 'n_alive_by_sex', 'asr_cancer_incidence', 'year'). Those
+# results no longer exist in v3 (hpvsim 3.0.0 on starsim): flows are pooled on
+# sim.results.all_hpv and recorded PER TIMESTEP (dt=0.25 -> 4/yr), and there is
+# no native by-age cancer count or ASR. The helpers below reconstruct exactly
+# the v2-style ANNUAL fields those three functions read, from a v3 sim plus two
+# attached analyzers (see build_baseline_analyzers()).
+
+# WHO World Standard Population weights over 18 five-year bins 0..85+ (matches
+# hpvsim_india/run_sim.py and v2 parameters.py); used to age-standardize the
+# per-age cancer incidence rate into an ASR.
+ASR_AGE_EDGES = np.array([0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60,
+                          65, 70, 75, 80, 85, 100])
+ASR_STD_WEIGHTS = np.array([.12, .10, .09, .09, .08, .08, .06, .06, .06, .06,
+                            .05, .04, .04, .03, .02, .01, 0.005, 0.005, 0])[:-1]
+
+# 18 five-year age bins (0-4, 5-9, ..., 80-84, 85+) for cancers_by_age.
+_AGE_EDGES_18 = np.append(np.arange(0, 90, 5).astype(float), 200.0)
+
+
+def asr_from_incidence(inc_by_age):
+    """Age-standardized rate from a length-18 cancer_incidence-by-age array."""
+    return float(np.dot(np.asarray(inc_by_age, dtype=float), ASR_STD_WEIGHTS))
+
+
+class cancers_by_age_annual(ss.Analyzer):
+    """Scale-weighted ANNUAL INCIDENT cervical cancers, binned into 18 five-year
+    age bins (0-4 .. 85+), reproducing v2's ``sim.results['cancers_by_age']``.
+
+    v3's hpv.AgeResults exposes only a PREVALENT cancer stock ('cancers', which
+    skews old and is much larger than annual cases) and an incidence RATE
+    ('cancer_incidence'). Neither is the annual incident COUNT-by-age the cohort
+    plots need (they subtract this from the annual all_hpv.new_cancers total, so
+    a prevalent stock would drive the residual negative). We therefore bin new
+    cancer onsets (ti_cancerous == ti) by age at onset each calendar year,
+    weighting by people.scale (required on the grow-multiscale engine).
+    """
+
+    def __init__(self, name='cancers_by_age_annual', **kwargs):
+        super().__init__(name=name, **kwargs)
+        self.edges = _AGE_EDGES_18
+        self.nbins = len(self.edges) - 1
+        self.hpv_modules = None
+        self.year_grid = None
+        self.by_age = None  # 'results' is a locked ss.Module attr; use own name
+
+    def init_pre(self, sim):
+        super().init_pre(sim)
+        from hpvsim.hpv import HPV
+        self.hpv_modules = [d for d in sim.diseases.values() if isinstance(d, HPV)]
+        yv = np.floor(np.asarray(sim.timevec.years)).astype(int)
+        self.year_grid = np.arange(int(yv.min()), int(yv.max()) + 1)
+        self.by_age = np.zeros((self.nbins, len(self.year_grid)))
+
+    def step(self):
+        sim = self.sim
+        ti = sim.ti
+        new = np.zeros(len(sim.people), dtype=bool)
+        for m in self.hpv_modules:
+            new |= (m.ti_cancerous.values == ti) & m.cancerous.values
+        if not new.any():
+            return
+        yi = sc.findfirst(self.year_grid, int(np.floor(float(sim.timevec[ti].years))))
+        ppl = sim.people
+        ages = np.asarray(ppl.age.values)[new]
+        w = np.asarray(ppl.scale.values)[new]
+        counts, _ = np.histogram(ages, bins=self.edges, weights=w)
+        self.by_age[:, yi] += counts
+
+
+def build_baseline_analyzers(start_asr=2000, end=2100):
+    """Analyzers that let _v3_annual() reconstruct the v2-style annual fields.
+
+    Returns [AgeResults(cancer_incidence by year -> ASR), cancers_by_age_annual].
+    """
+    import hpvsim as hpv
+    asr_years = list(range(int(start_asr), int(end) + 1))
+    age_res = hpv.AgeResults(result_args=sc.objdict(
+        cancer_incidence=sc.objdict(years=asr_years, edges=ASR_AGE_EDGES)))
+    return [age_res, cancers_by_age_annual()]
+
+
+def _v3_annual(sim):
+    """Reconstruct v2-style ANNUAL results from a finished v3 sim + analyzers.
+
+    Returns an sc.objdict exposing exactly the fields the three finished-sim
+    plotters read: start, dt(=1, annual), years, cancers, cancers_by_age
+    (18 x nyears), n_female / n_alive_by_sex (females at index 0), and
+    asr_cancer_incidence (per 100k). All arrays are indexed by (year - start).
+    """
+    import hpvsim as hpv
+    r = sim.results
+    tvy = np.asarray(r.timevec.years)
+    yv = np.floor(tvy).astype(int)
+    start = int(yv.min())
+    end = int(yv.max())
+    all_years = np.arange(start, end + 1)
+    # Drop trailing PARTIAL calendar years: at dt<1 the final year often holds
+    # only its first sub-step (e.g. stop=2100 -> only the 2100.0 tick), so its
+    # annual flow sum / incidence would crater. Keep only full-width years.
+    tick_counts = np.array([(yv == y).sum() for y in all_years])
+    full = int(tick_counts.max())
+    last = len(all_years)
+    while last > 1 and tick_counts[last - 1] < full:
+        last -= 1
+    years = all_years[:last]
+    end = int(years[-1])
+    nyr = len(years)
+
+    # Annual incident cancers = per-year sum of the pooled per-timestep flow.
+    new_cancers = np.asarray(r.all_hpv.new_cancers, dtype=float)
+    cancers = np.array([new_cancers[yv == y].sum() for y in years])
+
+    # Female population stock: value at the first tick of each calendar year.
+    n_female = np.asarray(r.n_female, dtype=float)
+    females = np.array([n_female[yv == y][0] if (yv == y).any() else np.nan
+                        for y in years])
+    n_alive_by_sex = np.vstack([females, np.full(nyr, np.nan)])
+
+    # cancers_by_age (18 x nyears) from the custom incident analyzer.
+    try:
+        cba = sim.analyzers['cancers_by_age_annual']
+    except Exception as e:
+        raise RuntimeError('plot_bars: sim is missing the cancers_by_age_annual '
+                           'analyzer; build it with build_baseline_analyzers().') from e
+    cancers_by_age = np.zeros((cba.nbins, nyr))
+    for j, y in enumerate(cba.year_grid):
+        i = int(y - start)
+        if 0 <= i < nyr:
+            cancers_by_age[:, i] = cba.by_age[:, j]
+
+    # ASR series from hpv.AgeResults cancer_incidence (0 before its first year).
+    age_res = next((a for a in sim.analyzers.values()
+                    if isinstance(a, hpv.AgeResults)), None)
+    asr = np.zeros(nyr)
+    if age_res is not None and 'cancer_incidence' in age_res.outputs:
+        for y, inc in age_res.outputs['cancer_incidence'].items():
+            i = int(float(y) - start)
+            if 0 <= i < nyr:
+                asr[i] = asr_from_incidence(inc)
+
+    return sc.objdict(
+        start=start, dt=1, years=years.astype(float), cancers=cancers,
+        cancers_by_age=cancers_by_age, n_female=females,
+        n_alive_by_sex=n_alive_by_sex, asr_cancer_incidence=asr,
+    )
+
+
 def plot_stacked_bars(location, coverage=90, add_tt=False, resfolder='results/v2.2.6_baseline'):
     import pandas as pd
 
@@ -794,13 +945,20 @@ def plot_baseline(sim, data_file='data/kenya_cancer_cases.csv',
         figsize: Figure size tuple
     """
     
+    # v3 adapter: annual v2-style arrays reconstructed from the finished sim.
+    adj = _v3_annual(sim)
+    cancers = adj['cancers']
+    cancers_by_age = adj['cancers_by_age']
+    females = adj['n_female']
+    asr = adj['asr_cancer_incidence']
+
     # Load the data
     try:
         cancer_data = pd.read_csv(data_file)
     except:
         print(f"Warning: Could not load {data_file}")
         cancer_data = None
-    
+
     # Set up the figure
     fig, axes = plt.subplots(2, 2, figsize=figsize)
     fig.suptitle('HPV-FASTER Kenya: Model Results', fontsize=16, fontweight='bold')
@@ -817,17 +975,17 @@ def plot_baseline(sim, data_file='data/kenya_cancer_cases.csv',
     ax_a = axes[0, 0]
     
     # Get the start year and timestep info
-    start_year = sim['start']
-    dt = sim['dt']
-    
+    start_year = adj['start']
+    dt = adj['dt']
+
     # Plot model results for each year
     for i, year in enumerate(years_to_plot):
         # Calculate the index for this year
         year_idx = int((year - start_year))
-        
-        if year_idx < sim.results['cancers_by_age'].shape[1]:
-            cancers_by_age = sim.results['cancers_by_age'][:, year_idx]
-            ax_a.plot(age_bin_centers, cancers_by_age, 
+
+        if year_idx < cancers_by_age.shape[1]:
+            cba_year = cancers_by_age[:, year_idx]
+            ax_a.plot(age_bin_centers, cba_year,
                      color=colors[i], linewidth=2.5, 
                      label=f'{year} (model)', marker='o', markersize=5)
     
@@ -853,14 +1011,14 @@ def plot_baseline(sim, data_file='data/kenya_cancer_cases.csv',
     ax_a.set_xlim(-5, 95)
     
     # Get indices for year >= 2000 for panels B-D
-    years = sim.results['year']
+    years = adj['years']
     idx_2000 = np.where(years >= 2000)[0]
     years_subset = years[idx_2000]
-    
+
     # ========== PANEL B: Total Cancers Over Time ==========
     ax_b = axes[0, 1]
-    
-    total_cancers = sim.results['cancers'][idx_2000]
+
+    total_cancers = cancers[idx_2000]
     
     ax_b.plot(years_subset, total_cancers, linewidth=2.5, color='#e74c3c', label='Annual cancers')
     
@@ -874,7 +1032,7 @@ def plot_baseline(sim, data_file='data/kenya_cancer_cases.csv',
     # ========== PANEL C: Female Population Over Time ==========
     ax_c = axes[1, 0]
     
-    female_pop = sim.results['n_alive_by_sex'][0, idx_2000]  # Index 0 for females
+    female_pop = females[idx_2000]  # Index 0 for females
     
     ax_c.plot(years_subset, female_pop, linewidth=2.5, color='#9b59b6')
     ax_c.fill_between(years_subset, female_pop, alpha=0.3, color='#9b59b6')
@@ -888,7 +1046,7 @@ def plot_baseline(sim, data_file='data/kenya_cancer_cases.csv',
     # ========== PANEL D: Cancer Incidence Over Time ==========
     ax_d = axes[1, 1]
     
-    asr_incidence = sim.results['asr_cancer_incidence'][idx_2000]
+    asr_incidence = asr[idx_2000]
     
     # Apply smoothing using a rolling average
     from scipy.ndimage import uniform_filter1d
@@ -918,12 +1076,13 @@ def plot_baseline(sim, data_file='data/kenya_cancer_cases.csv',
     plt.tight_layout()
 
     # Print summary statistics
+    i2025 = int(2025 - start_year)
     print("\n=== Summary Statistics ===")
-    print(f"Total cancers (2025-2100): {sim.results['cancers'][65:].sum():,.0f}")
-    print(f"Female population in 2025: {sim.results['n_alive_by_sex'][0, 65]:,.0f}")
-    print(f"Female population in 2100: {sim.results['n_alive_by_sex'][0, -1]:,.0f}")
-    print(f"ASR incidence in 2025: {sim.results['asr_cancer_incidence'][65]:.1f}")
-    print(f"ASR incidence in 2100: {sim.results['asr_cancer_incidence'][-1]:.1f}")
+    print(f"Total cancers (2025-2100): {cancers[i2025:].sum():,.0f}")
+    print(f"Female population in 2025: {females[i2025]:,.0f}")
+    print(f"Female population in 2100: {females[-1]:,.0f}")
+    print(f"ASR incidence in 2025: {asr[i2025]:.1f}")
+    print(f"ASR incidence in 2100: {asr[-1]:.1f}")
 
     # Save the figure
     plt.savefig('figures/baseline_sim.png', dpi=300, bbox_inches='tight')
@@ -948,12 +1107,17 @@ def plot_cohort_simplified(sim, start_cohort_year=2025, max_cohort_age=85, figsi
         figsize: Figure size tuple
     """
 
+    # v3 adapter: annual v2-style arrays reconstructed from the finished sim.
+    adj = _v3_annual(sim)
+    cancers = adj['cancers']
+    cancers_by_age = adj['cancers_by_age']
+
     # Get the start year and timestep info
-    start_year = sim['start']
-    dt = sim['dt']
+    start_year = adj['start']
+    dt = adj['dt']
 
     # Get years and filter to start_cohort_year onwards
-    years = sim.results['year']
+    years = adj['years']
     idx_start = np.where(years >= start_cohort_year)[0]
     years_subset = years[idx_start]
 
@@ -985,8 +1149,8 @@ def plot_cohort_simplified(sim, start_cohort_year=2025, max_cohort_age=85, figsi
         year_idx = int(year - start_year)
 
         # Get cancers by age for this year
-        if year_idx < sim.results['cancers_by_age'].shape[1]:
-            cancers_this_year = sim.results['cancers_by_age'][:, year_idx]
+        if year_idx < cancers_by_age.shape[1]:
+            cancers_this_year = cancers_by_age[:, year_idx]
 
             # For each age bin, determine which cohort group it belongs to
             years_since_cohort = year - start_cohort_year
@@ -1002,7 +1166,7 @@ def plot_cohort_simplified(sim, start_cohort_year=2025, max_cohort_age=85, figsi
                         group_cancers[group_name][year_i] += cancers_this_year[age_bin_i]
 
     # Get total cancers for calculating the grey section
-    total_cancers = sim.results['cancers'][idx_start]
+    total_cancers = cancers[idx_start]
 
     # Calculate the grey section (future cancers from sustained vaccination)
     sum_three_groups = (group_cancers['routine_vax'] +
@@ -1126,12 +1290,17 @@ def plot_cohort_decomposition(sim, start_cohort_year=2025, max_cohort_age=60, fi
         figsize: Figure size tuple
     """
     
+    # v3 adapter: annual v2-style arrays reconstructed from the finished sim.
+    adj = _v3_annual(sim)
+    cancers = adj['cancers']
+    cancers_by_age = adj['cancers_by_age']
+
     # Get the start year and timestep info
-    start_year = sim['start']
-    dt = sim['dt']
-    
+    start_year = adj['start']
+    dt = adj['dt']
+
     # Get years and filter to 2000 onwards
-    years = sim.results['year']
+    years = adj['years']
     idx_2000 = np.where(years >= 2000)[0]
     years_subset = years[idx_2000]
     
@@ -1180,9 +1349,9 @@ def plot_cohort_decomposition(sim, start_cohort_year=2025, max_cohort_age=60, fi
             continue
         
         # Get cancers by age for this year
-        if year_idx < sim.results['cancers_by_age'].shape[1]:
-            cancers_this_year = sim.results['cancers_by_age'][:, year_idx]
-            
+        if year_idx < cancers_by_age.shape[1]:
+            cancers_this_year = cancers_by_age[:, year_idx]
+
             # For each age bin, determine which cohort it belongs to
             years_since_cohort = year - start_cohort_year
             
@@ -1200,7 +1369,7 @@ def plot_cohort_decomposition(sim, start_cohort_year=2025, max_cohort_age=60, fi
     fig, ax = plt.subplots(figsize=figsize)
     
     # Total cancers line (for comparison)
-    total_cancers = sim.results['cancers'][idx_2000]
+    total_cancers = cancers[idx_2000]
     ax.plot(years_subset, total_cancers, linewidth=3, color='black', 
             label='Total incident cancers', zorder=100, linestyle='--', alpha=0.8)
     
